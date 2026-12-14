@@ -103,9 +103,42 @@ static void test_render(void)
     assert(!render(&l, &flags, &time, 0, 0, NULL));
 }
 
+static void test_stereo_render(void)
+{
+    enum { N = 2048 };
+    vp330_config_t c = vp330_defaults();
+    c.ensemble = 1;
+    vp330_t ref, actual;
+    assert(!vp330_init(&ref, &c) && !vp330_init(&actual, &c));
+    float scratch[2 * N], in[N], left[N], right[N];
+    live_t l = {.vp330 = &actual, .capacity = N, .scratch = scratch};
+    atomic_init(&l.error, 0);
+    AudioTimeStamp time = {0};
+    AudioUnitRenderActionFlags flags = 0;
+    AudioBufferList *io = calloc(1, offsetof(AudioBufferList, mBuffers) + 2 * sizeof(AudioBuffer));
+    assert(io);
+    io->mNumberBuffers = 2;
+    for (int i = 0; i < 2; ++i) io->mBuffers[i].mNumberChannels = 1;
+    for (int i = 0; i < N; ++i) in[i] = 0.3f * sinf(0.06f * (float)i);
+    capture = in;
+    capture_mode = 1;
+    assert(!render(&l, &flags, &time, 0, N, io));
+    vp330_process_stereo(&ref, in, left, right, N);
+    assert(memcmp(left, right, sizeof(left)));
+    assert(!memcmp(io->mBuffers[0].mData, left, sizeof(left)));
+    assert(!memcmp(io->mBuffers[1].mData, right, sizeof(right)));
+    /* A capture failure must silence both output planes. */
+    capture_mode = 3;
+    assert(!render(&l, &flags, &time, 0, N, io));
+    assert(flags & kAudioUnitRenderAction_OutputIsSilence);
+    for (int i = 0; i < 2 * N; ++i) assert(scratch[i] == 0);
+    free(io);
+}
+
 int main(void)
 {
     test_render();
+    test_stereo_render();
     puts("Live callback tests passed (synthetic microphone input)");
     return 0;
 }

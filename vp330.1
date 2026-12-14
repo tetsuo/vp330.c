@@ -1,19 +1,22 @@
 .TH VP330 1 "December 14, 2026" "vp330" "User Commands"
 .SH NAME
-vp330 \- channel vocoder
+vp330 \- ten-band vocoder with optional stereo ensemble
 .SH SYNOPSIS
 .B vp330
 .RI [ options ]
 .SH DESCRIPTION
 .B vp330
-applies the spectral envelope of the input signal to a synthesized carrier.
+applies the spectral envelope of the input to a synthesized carrier.
+The model uses the ten stagger-tuned channels of the VP-330 FLH16C,
+a separate high-pass microphone path and an optional stereo ensemble.
+.PP
 By default, it reads PCM from standard input and writes it to standard output.
 The PCM format is mono, signed 16-bit little-endian, without a header.
 .PP
 For files and pipes,
 .B vp330
 compensates for the processing delay to align the output with the input.
-The output has the same duration as the input unless
+The output has the same number of frames as the input unless
 .B \-\-tail
 adds a release tail.
 .SH OPTIONS
@@ -49,7 +52,9 @@ Requires a seekable output file specified with
 .BR \-o .
 .TP
 .BI \-r " HZ"
-Set the sample rate, 8000 to 96000 Hz (default: 44100).
+Set the sample rate, 16000 to 96000 Hz (default: 44100).
+The input is not resampled.
+Lower rates cannot accommodate the full bank with sufficient headroom.
 .TP
 .BI \-p " HZ" | NOTE
 Set the carrier root pitch in Hz or by note name, such as C3 or F#3.
@@ -82,39 +87,23 @@ and
 .B \-\-intervals
 are present, the last one takes effect.
 .TP
-.BI \-b " N"
-Select 4 to 32 logarithmically spaced frequency bands (default: 16).
+.B \-\-ensemble
+Enable the four-delay ensemble and stereo output.
+Input remains mono.
+Raw stereo output alternates left and right samples.
+WAV files have two channels and live playback uses both channels.
 .TP
-.BI \-w " WAVE"
-Select the carrier waveform:
-.BR saw ,
-.BR square ,
-or
-.BR blend .
-The default is
-.BR saw .
-.TP
-.BI \-\-low " HZ"
-Set the lowest band center frequency in Hz (default: 120).
-.TP
-.BI \-\-high " HZ"
-Set the highest band center frequency in Hz.
-The default is the smaller of 8000 Hz and 42% of the sample rate.
-.TP
-.BI \-\-attack " MS"
-Set the envelope attack time, 0.5 to 100 ms (default: 4).
-.TP
-.BI \-\-release " MS"
-Set the envelope release time, 1 to 500 ms (default: 35).
+.BI \-\-tone " LEVEL"
+Set the high-pass microphone contribution, 0 to 1 (default: 0.5).
+Set to 0 for only the voiced filter bank.
 .TP
 .BI \-\-gate " LEVEL"
-Set the envelope floor, 0 to 0.2 (default: 0.0015).
-.TP
-.BI \-\-noise " MIX"
-Set the proportion of noise in the carrier, 0 to 1 (default: 0.06).
+Set the microphone threshold, 0 to 0.2 (default: 0.0015).
+Both wet paths fade in between this peak level and twice this level.
+Set to 0 to disable the gate.
 .TP
 .BI \-\-gain " GAIN"
-Set the gain of the processed signal, 0 to 10 (default: 1.6).
+Set wet gain before soft limiting, 0 to 10 (default: 2).
 .TP
 .BI \-\-mix " LEVEL"
 Set the dry/wet mix from 0 (original signal) to 1 (processed signal).
@@ -129,3 +118,12 @@ Append a release tail of 0 to 2000 ms after the input ends (default: 0).
 .TP
 .BR \-h ", " \-\-help
 Print a summary of the options and exit.
+.SH NOTES
+The filter bank, detector response and 8-foot carrier waveform are fixed.
+The band, frequency range, waveform, attack, release and noise
+options from version 1.0.0 are not supported.
+.SH EXAMPLES
+.nf
+vp330 \-\-mic \-p C3 \-\-chord minor \-\-ensemble
+vp330 \-r 48000 \-i voice.pcm \-\-wav \-o choir.wav \-\-chord major
+.fi

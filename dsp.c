@@ -11,49 +11,27 @@
 #include <arm_neon.h>
 #endif
 
-/* An envelope value of 65535 represents unity gain. Output may overwrite either input. */
-static void neon_sub(const uint16_t *in, uint16_t *out, size_t n, uint16_t threshold)
-{
-    size_t i = 0;
-#if VP330_NEON
-    const uint16x8_t vfloor = vdupq_n_u16(threshold);
-    for (; n - i >= 8; i += 8)
-        vst1q_u16(out + i, vqsubq_u16(vld1q_u16(in + i), vfloor));
-#endif
-    for (; i < n; ++i)
-        out[i] = in[i] > threshold ? (uint16_t)(in[i] - threshold) : 0;
-}
-
-static void neon_avg_round(const uint16_t *a, const uint16_t *b, uint16_t *out, size_t n)
-{
-    size_t i = 0;
-#if VP330_NEON
-    for (; n - i >= 8; i += 8)
-        vst1q_u16(out + i, vrhaddq_u16(vld1q_u16(a + i), vld1q_u16(b + i)));
-#endif
-    for (; i < n; ++i)
-        out[i] = (uint16_t)(((uint32_t)a[i] + b[i] + 1u) >> 1);
-}
-
 #define PI 3.14159265358979323846
-#define MAX_CARRIER_GAIN 80.0f
-#define HARMONIC_LIMIT 64 /* includes the blend sub-octave */
-/* Invert the fifth to separate the peaks and keep the root dominant. */
-#define BLEND_SAW 0.62f
-#define BLEND_SUB 0.28f
-#define BLEND_FIFTH (-0.36f)
 #define STATE_FLOOR 1e-20f
 #define INPUT_LIMIT 8.0f
+#define HARMONICS 32
+#define COMPANDER_KNEE 0.125f
+#define DIODE_DROP 0.05f /* 0.5 V, relative to the 10 V PWM ramp */
 
-vp330_config_t vp330_defaults(void)
+/* FLH16C, service notes p. 13. Each row repeats C1-C4 and C8-C11. */
+static const struct { double nf, r21_k; } filters[VP330_BANDS] = {
+    {56, 56}, {39, 56}, {27, 56}, {18, 56}, {12, 68},
+    {8.2, 82}, {5.6, 100}, {3.9, 100}, {2.7, 100}, {1.8, 100}
+};
+
+static float clean(float x)
 {
-    return (vp330_config_t){
-        .sample_rate = 44100, .bands = 16, .wave = VP330_SAW,
-        .pitch = 150.0f, .voices = 1, .intervals = {0},
-        .low_hz = 120.0f, .high_hz = 0.0f,
-        .attack_ms = 4.0f, .release_ms = 35.0f,
-        .gate = 0.0015f, .noise = 0.06f, .gain = 1.6f, .mix = 1.0f
-    };
+    return fabsf(x) > STATE_FLOOR ? x : 0;
+}
+
+static float lerp(float a, float b, float t)
+{
+    return a + (b - a) * t;
 }
 
 static int in_range(float x, float low, float high)
@@ -61,452 +39,237 @@ static int in_range(float x, float low, float high)
     return isfinite(x) && x >= low && x <= high;
 }
 
-static uint16_t quantize_envelope(float x)
+/* Required power of the remaining zero after factoring out (1 - z^-1). */
+static double zero_power(double w, double w0, double alpha, double r2, double stiffness)
 {
-    return (uint16_t)(fminf(1.0f, fmaxf(0.0f, x)) * 65535.0f + 0.5f);
+    double s = sin(w / 2);
+    double re = -stiffness - (1 + r2) * 2 * s * s;
+    double im = (1 - r2) * sin(w);
+    double t = (w * w - w0 * w0) / (2 * alpha * w);
+    return (re * re + im * im) / (4 * s * s * (1 + t * t));
 }
 
-#if VP330_NEON
-#define VW 4
-typedef float32x4_t vf;
-static inline vf vf_load(const float *p) { return vld1q_f32(p); }
-static inline void vf_store(float *p, vf x) { vst1q_f32(p, x); }
-static inline vf vf_set(float x) { return vdupq_n_f32(x); }
-static inline vf vf_add(vf a, vf b) { return vaddq_f32(a, b); }
-static inline vf vf_mul(vf a, vf b) { return vmulq_f32(a, b); }
-static inline vf vf_madd(vf a, vf b, vf c) { return vmlaq_f32(a, b, c); }
-static inline vf vf_peak(vf a, vf b) { return vmaxq_f32(a, vabsq_f32(b)); }
-static inline vf vf_clean(vf x)
+static int bandpass(vp330_coefficients_t *c, size_t i, double w,
+                    double alpha, double lo, double hi)
 {
-    vf a = vabsq_f32(x);
-    return vbslq_f32(vandq_u32(vcgtq_f32(a, vf_set(STATE_FLOOR)),
-                               vcltq_f32(a, vf_set(1e20f))), x, vf_set(0));
+    /* Map the analog poles exactly. Fit the numerator at both stage resonances. */
+    double r = exp(-alpha);
+    double s = sin(0.5 * sqrt(w * w - alpha * alpha));
+    double stiffness = -(1 - r) * (1 - r) - 4 * r * s * s;
+    double low = zero_power(lo, w, alpha, r * r, stiffness);
+    double high = zero_power(hi, w, alpha, r * r, stiffness);
+    double m = (low - high) / (2 * (cos(lo) - cos(hi)));
+    double sum = low + 2 * m * (1 - cos(lo));
+    if (!(sum > 0 && sum > 4 * m)) return 0;
+    double a = sqrt(sum), b = sqrt(sum - 4 * m);
+    c->b0[i] = (float)((a + b) * 0.5);
+    c->u[i] = (float)((a - b) * 0.5);
+    c->feedback[i] = (float)(stiffness + r * r);
+    c->stiffness[i] = (float)stiffness;
+    double f1 = 1 + (double)c->feedback[i];
+    double f2 = (double)c->stiffness[i] - (double)c->feedback[i];
+    return fabs(f2) < 1 && fabs(f1) < 1 - f2;
 }
-static inline float vf_hsum(vf x)
-{
-#if defined(__aarch64__) || defined(_M_ARM64)
-    return vaddvq_f32(x);
-#else
-    float32x2_t half = vadd_f32(vget_low_f32(x), vget_high_f32(x));
-    return vget_lane_f32(half, 0) + vget_lane_f32(half, 1);
-#endif
-}
-#else
-#define VW 1
-typedef float vf;
-static inline vf vf_load(const float *p) { return *p; }
-static inline void vf_store(float *p, vf x) { *p = x; }
-static inline vf vf_set(float x) { return x; }
-static inline vf vf_add(vf a, vf b) { return a + b; }
-static inline vf vf_mul(vf a, vf b) { return a * b; }
-static inline vf vf_madd(vf a, vf b, vf c) { return a + b * c; }
-static inline vf vf_peak(vf a, vf b) { return fmaxf(a, fabsf(b)); }
-static inline vf vf_clean(vf x)
-{
-    float a = fabsf(x);
-    return a > STATE_FLOOR && a < 1e20f ? x : 0.0f;
-}
-static inline float vf_hsum(vf x) { return x; }
-#endif
 
-/* For denominator 1 - f1*z^-1 - f2*z^-2, use p = s1 and q = s1 + s2.
- * Compute f1 - 1 and f1 + f2 - 1 in double precision to keep low bands in tune. */
-static inline vf biquad(vf b0, vf feedback, vf stiffness, vf x, vf *p, vf *q)
+static vp330_filter_t highpass(double k, double a, double b)
 {
-    vf bx = vf_mul(b0, x);
-    vf y = vf_add(bx, *p);
-    *p = vf_madd(vf_add(*q, bx), feedback, y);
-    *q = vf_madd(*q, stiffness, y);
+    if (b == 0) {
+        double g = k / (k + a);
+        return (vp330_filter_t){.b0 = (float)g, .b1 = (float)-g, .f1 = (float)(2 * g - 1)};
+    }
+    double norm = 1 / (k * k + a * k + b);
+    double g = k * k * norm;
+    return (vp330_filter_t){(float)g, (float)(-2*g), (float)g,
+                            (float)(2*(k*k - b)*norm), (float)((a*k - k*k - b)*norm), 0, 0};
+}
+
+static void microphone_filters(vp330_t *v)
+{
+    double rate = v->cfg.sample_rate;
+    double pole = 1 / (10000 * 10e-9); /* IC5, R223/C112 */
+    v->emphasis = highpass(pole / tan(pole / (2 * rate)), pole, 0);
+
+    /* VBH106 Q1: split the loaded three-capacitor ladder at its real pole. */
+    double a = 1 / (12000 * 2.2e-9), b = 1 / (33000 * 2.2e-9), c = 1 / (10000 * 2.2e-9);
+    double sum = a + 3 * b, pairs = 2 * b * (a + c), product = a * b * c;
+    double lo = 0, hi = sum;
+    for (int i = 0; i < 52; ++i) {
+        double p = (lo + hi) / 2;
+        if (((p - sum)*p + pairs)*p < product) lo = p;
+        else hi = p;
+    }
+    double k = 2 * PI * 4500 / tan(PI * 4500 / rate);
+    v->bypass[0] = highpass(k, lo, 0);
+    v->bypass[1] = highpass(k, sum - lo, product / lo);
+    double q2 = 1 / (22000 * 2.2e-9), q3 = 1 / (47000 * 2.2e-9);
+    v->bypass[2] = highpass(k, 2 * q2, q2 / (12000 * 2.2e-9));
+    v->bypass[3] = highpass(k, 2 * q3, q3 / (6800 * 2.2e-9));
+}
+
+static inline float filter(vp330_filter_t *f, float x)
+{
+    float y = f->b0 * x + f->s1;
+    f->s1 = f->s2 + f->b1 * x + f->f1 * y;
+    f->s2 = f->b2 * x + f->f2 * y;
     return y;
 }
 
-typedef struct {
-    vf b0, feedback, stiffness, p1, q1, p2, q2;
-} block_t;
-
-static inline block_t load_block(const vp330_coefficients_t *c, const vp330_bank_t *b, size_t i)
-{
-    return (block_t){vf_load(c->b0 + i), vf_load(c->feedback + i), vf_load(c->stiffness + i),
-                   vf_load(b->first.s1 + i), vf_load(b->first.s2 + i),
-                   vf_load(b->second.s1 + i), vf_load(b->second.s2 + i)};
-}
-
-static inline vf tick(block_t *b, float x)
-{
-    vf y = biquad(b->b0, b->feedback, b->stiffness, vf_set(x), &b->p1, &b->q1);
-    return biquad(b->b0, b->feedback, b->stiffness, y, &b->p2, &b->q2);
-}
-
-static inline void store_block(vp330_bank_t *b, size_t i, block_t s)
-{
-    /* Clear tiny or invalid states once per hop without changing the floating-point mode. */
-    vf_store(b->first.s1 + i, vf_clean(s.p1));
-    vf_store(b->first.s2 + i, vf_clean(s.q1));
-    vf_store(b->second.s1 + i, vf_clean(s.p2));
-    vf_store(b->second.s2 + i, vf_clean(s.q2));
-}
-
-/* Interleave two NEON groups to reduce stalls between filter steps.
- * The scalar loop processes one sample at a time for automatic vectorization. */
-static inline void bank_measure(const vp330_coefficients_t *restrict c, vp330_bank_t *restrict b,
-                                const float *restrict x, size_t n, size_t lanes,
-                                float *restrict out, int energy)
-{
-#if VP330_NEON
-    size_t i = 0;
-    for (; i + 2 * VW <= lanes; i += 2 * VW) {
-        block_t a = load_block(c, b, i), d = load_block(c, b, i + VW);
-        vf pa = vf_set(0), pd = vf_set(0);
-        for (size_t j = 0; j < n; ++j) {
-            vf y = tick(&a, x[j]), z = tick(&d, x[j]);
-            pa = energy ? vf_madd(pa, y, y) : vf_peak(pa, y);
-            pd = energy ? vf_madd(pd, z, z) : vf_peak(pd, z);
-        }
-        store_block(b, i, a);
-        store_block(b, i + VW, d);
-        vf_store(out + i, vf_clean(pa));
-        vf_store(out + i + VW, vf_clean(pd));
-    }
-    for (; i < lanes; i += VW) {
-        block_t s = load_block(c, b, i);
-        vf acc = vf_set(0);
-        for (size_t j = 0; j < n; ++j) {
-            vf y = tick(&s, x[j]);
-            acc = energy ? vf_madd(acc, y, y) : vf_peak(acc, y);
-        }
-        store_block(b, i, s);
-        vf_store(out + i, vf_clean(acc));
-    }
-#else
-    memset(out, 0, lanes * sizeof(*out));
-    for (size_t j = 0; j < n; ++j) {
-        for (size_t i = 0; i < lanes; i += VW) {
-            block_t s = load_block(c, b, i);
-            vf y = tick(&s, x[j]);
-            vf_store(b->first.s1 + i, s.p1);
-            vf_store(b->first.s2 + i, s.q1);
-            vf_store(b->second.s1 + i, s.p2);
-            vf_store(b->second.s2 + i, s.q2);
-            vf acc = vf_load(out + i);
-            vf_store(out + i, energy ? vf_madd(acc, y, y) : vf_peak(acc, y));
-        }
-    }
-    for (size_t i = 0; i < lanes; i += VW) {
-        store_block(b, i, load_block(c, b, i));
-        vf_store(out + i, vf_clean(vf_load(out + i)));
-    }
-#endif
-}
-
-static inline float polyblep(float phase, float dt, float inv_dt)
-{
-    if (phase < dt) {
-        float x = phase * inv_dt;
-        return x + x - x * x - 1.0f;
-    }
-    if (phase > 1.0f - dt) {
-        float x = (phase - 1.0f) * inv_dt;
-        return x * x + x + x + 1.0f;
-    }
-    return 0.0f;
-}
-
-static inline float saw(float phase, float dt, float inv_dt)
-{
-    return 2.0f * phase - 1.0f - polyblep(phase, dt, inv_dt);
-}
-
-static inline float square(float phase, float dt, float inv_dt)
-{
-    float shifted = phase + (phase < 0.5f ? 0.5f : -0.5f);
-    return (phase < 0.5f ? 1.0f : -1.0f) +
-           polyblep(phase, dt, inv_dt) - polyblep(shifted, dt, inv_dt);
-}
-
-/* At high pitches, band gain can amplify aliases. Sum only harmonics below Nyquist.
- * Use sinc squared to match the smoothing of PolyBLEP. */
-static void harmonic_block(vp330_oscillator_t *o, vp330_wave_t wave, float *x, size_t n, int add)
-{
-    /* The sub-octave sets the fundamental. The saw adds even harmonics.
-     * The fifth reinforces odd multiples of the third harmonic. */
-    int sub = wave == VP330_BLEND;
-    uint64_t period = UINT64_C(1) << (32 + sub);
-    size_t count = (size_t)((period / 2 - 1) / o->phase_inc);
-    double weight[HARMONIC_LIMIT];
-    double step = PI * o->phase_inc / (double)period;
-    for (size_t h = 1; h <= count; ++h) {
-        double scale = -2.0;
-        if (sub) {
-            scale = 4.0 * (h & 1 ? (double)BLEND_SUB : -(double)BLEND_SAW);
-            if (h % 6 == 3) scale += 12.0 * (double)BLEND_FIFTH;
-        } else if (wave == VP330_SQUARE) scale = h & 1 ? 4.0 : 0.0;
-        double a = step * (double)h;
-        double sinc = sin(a) / a;
-        weight[h - 1] = scale * sinc * sinc / (PI * (double)h);
-    }
-    uint64_t phase = o->phase;
-    for (size_t j = 0; j < n; ++j) {
-        /* The Clenshaw recurrence needs one sine and cosine pair per sample.
-         * Use the same fixed-point phase as PolyBLEP. */
-        double angle = (2 * PI / (double)period) * (double)(phase & (period - 1));
-        double c = 2 * cos(angle), b1 = 0, b2 = 0;
-        for (size_t h = count; h; --h) {
-            double b = weight[h - 1] + c * b1 - b2;
-            b2 = b1;
-            b1 = b;
-        }
-        float y = (float)(sin(angle) * b1);
-        x[j] = add ? x[j] + y : y;
-        phase = (phase + o->phase_inc) & UINT64_C(0x1ffffffff);
-    }
-    o->phase = phase;
-}
-
-static inline void blep_block(vp330_oscillator_t *o, vp330_wave_t wave, float *x, size_t n, int add)
-{
-    uint64_t phase = o->phase;
-    const float dt = o->dt, inv_dt = o->inv_dt;
-    for (size_t j = 0; j < n; ++j) {
-        float p = (float)(uint32_t)phase * 0x1p-32f;
-        float y;
-        switch (wave) {
-        case VP330_SQUARE:
-            y = square(p, dt, inv_dt);
-            break;
-        case VP330_BLEND: {
-            /* The sub-octave can fall below the lowest band. Reinforce its third harmonic. */
-            float sub = (float)phase * 0x1p-33f;
-            float fifth = (float)((3 * phase) & UINT64_C(0x1ffffffff)) * 0x1p-33f;
-            y = BLEND_SAW * saw(p, dt, inv_dt) +
-                BLEND_SUB * square(sub, dt * 0.5f, inv_dt * 2.0f) +
-                BLEND_FIFTH * square(fifth, dt * 1.5f, inv_dt * (2.0f / 3.0f));
-            break;
-        }
-        default:
-            y = saw(p, dt, inv_dt);
-            break;
-        }
-        x[j] = add ? x[j] + y : y;
-        phase = (phase + o->phase_inc) & UINT64_C(0x1ffffffff);
-    }
-    o->phase = phase;
-}
-
-static inline void oscillator_block(vp330_oscillator_t *o, vp330_wave_t wave, float *x, size_t n, int add)
-{
-    if (o->phase_inc < (UINT64_C(1) << 32) / HARMONIC_LIMIT)
-        blep_block(o, wave, x, n, add);
-    else
-        harmonic_block(o, wave, x, n, add);
-}
-
-/* All voices share one carrier bank; noise is added once to the whole chord. */
-static void carrier_block(vp330_t *v, float *x, size_t n)
-{
-    oscillator_block(&v->osc[0], v->cfg.wave, x, n, 0);
-    for (size_t i = 1; i < v->cfg.voices; ++i)
-        oscillator_block(&v->osc[i], v->cfg.wave, x, n, 1);
-    if (v->cfg.noise > 0.0f) {
-        uint32_t rng = v->rng;
-        float noise = v->cfg.noise, tone = (1.0f - noise) * v->voice_scale;
-        for (size_t j = 0; j < n; ++j) {
-            rng ^= rng << 13;
-            rng ^= rng >> 17;
-            rng ^= rng << 5;
-            float r = (float)(rng >> 8) * (2.0f / 16777215.0f) - 1.0f;
-            x[j] = x[j] * tone + r * noise;
-        }
-        v->rng = rng;
-    } else if (v->cfg.voices > 1) {
-        for (size_t j = 0; j < n; ++j)
-            x[j] *= v->voice_scale;
-    }
-}
-
-/* Include both real poles when a wide band is overdamped. */
-static double pole_radius(const vp330_coefficients_t *c, size_t i)
-{
-    double f1 = 1.0 + (double)c->feedback[i];
-    double f2 = (double)c->stiffness[i] - (double)c->feedback[i];
-    double d = f1 * f1 + 4 * f2;
-    return d < 0 ? sqrt(-f2) : (fabs(f1) + sqrt(d)) * 0.5;
-}
-
-/* After ten time constants, the initial response falls to about 11 * exp(-10). */
-static size_t calibration_warmup(const vp330_t *v)
-{
-    double slowest = 0;
-    for (size_t i = 0; i < v->cfg.bands; ++i)
-        slowest = fmax(slowest, pole_radius(&v->coeff, i));
-    return (size_t)fmax((double)(v->cfg.sample_rate / 10), ceil(-10.0 / log(slowest)));
-}
-
-/* Calibrate each band with its own signal. Keep the oscillator and filter states. */
-static void calibrate_carrier(vp330_t *v)
-{
-    float carrier[VP330_MAX_HOP], measured[VP330_MAX_BANDS];
-    double energy[VP330_MAX_BANDS] = {0};
-    size_t measure = (size_t)v->cfg.sample_rate * 3 / 10;
-    for (int measuring = 0; measuring <= 1; ++measuring) {
-        size_t left = measuring ? measure : calibration_warmup(v);
-        while (left) {
-            size_t n = left < v->hop ? left : v->hop;
-            carrier_block(v, carrier, n);
-            bank_measure(&v->coeff, &v->carrier, carrier, n, v->lanes, measured, 1);
-            if (measuring)
-                for (size_t i = 0; i < v->cfg.bands; ++i)
-                    energy[i] += (double)measured[i];
-            left -= n;
-        }
-    }
-    for (size_t i = 0; i < v->cfg.bands; ++i) {
-        float rms = (float)sqrt(energy[i] / (double)measure);
-        /* Reverse the polarity of alternate bands to prevent cancellation at crossovers. */
-        v->carrier_gain[i] = (i & 1 ? -1.0f : 1.0f) /
-                            fmaxf(rms, 1.0f / MAX_CARRIER_GAIN);
-    }
-}
-
-static float time_coefficient(float ms, int rate, size_t n)
-{
-    return -expm1f(-(float)n / (0.001f * ms * (float)rate));
-}
-
+/* Centers scale as 1/C. Interpolate on that grid, not a constant band spacing. */
 static void formant_map(vp330_t *v)
 {
-    double spacing = log((double)v->cfg.high_hz / (double)v->cfg.low_hz) / (double)(v->cfg.bands - 1);
-    double shift = (double)v->cfg.formant * log(2.0) / (12.0 * spacing);
-    for (size_t i = 0; i < v->cfg.bands; ++i) {
-        double src = (double)i - shift;
-        v->formant_src[i] = (int)floor(src);
-        v->formant_frac[i] = (float)(src - floor(src));
+    double ratio = exp2((double)v->cfg.formant / 12);
+    for (int i = 0; i < VP330_BANDS; ++i) {
+        double cap = filters[i].nf * ratio;
+        int j = 0;
+        while (j < VP330_BANDS - 2 && filters[j + 1].nf > cap) ++j;
+        double pos = j + log(filters[j].nf / cap) / log(filters[j].nf / filters[j + 1].nf);
+        v->formant_src[i] = (int)floor(pos);
+        v->formant_frac[i] = (float)(pos - floor(pos));
     }
 }
 
-static vp330_oscillator_t make_oscillator(double pitch, int rate)
+static vp330_oscillator_t make_oscillator(double hz, int rate)
 {
-    vp330_oscillator_t o = {0};
-    o.phase_inc = (uint32_t)llround(pitch * 0x1p32 / rate);
-    o.dt = (float)o.phase_inc * 0x1p-32f;
-    o.inv_dt = 1.0f / o.dt;
-    return o;
+    uint32_t step = (uint32_t)llround(hz * 0x1p32 / rate);
+    float dt = (float)step * 0x1p-32f;
+    /* TP6A and TP4A, p. 6. Interpolate peak-to-peak voltage between test notes. */
+    static const double midi[] = {36, 41, 48, 53, 60};
+    static const double vpp[] = {2.9, 2.4, 2.0, 1.8, 1.6};
+    double note = 69 + 12 * log2(hz / 440);
+    size_t i = 0;
+    while (i < 3 && note > midi[i + 1]) ++i;
+    double t = fmax(0, fmin(1, (note - midi[i]) / (midi[i + 1] - midi[i])));
+    return (vp330_oscillator_t){0, step, dt, 1 / dt, (float)((vpp[i] + t * (vpp[i + 1] - vpp[i])) / 2)};
 }
+
+vp330_config_t vp330_defaults(void)
+{
+    return (vp330_config_t){
+        .sample_rate = 44100, .pitch = 150, .voices = 1,
+        .gate = 0.0015f, .tone = 0.5f, .gain = 2, .mix = 1
+    };
+}
+
+static int valid_levels(float tone, float gate, float gain, float mix, float formant)
+{
+    return in_range(tone, 0, 1) && in_range(gate, 0, 0.2f) && in_range(gain, 0, 10) &&
+           in_range(mix, 0, 1) && in_range(formant, -12, 12);
+}
+
+static void init_ensemble(vp330_t *v);
 
 const char *vp330_init(vp330_t *v, const vp330_config_t *config)
 {
     vp330_config_t c = *config;
-    if (c.sample_rate < 8000 || c.sample_rate > VP330_MAX_RATE)
-        return "sample rate must be 8000..96000 Hz";
-    if (c.bands < 4 || c.bands > VP330_MAX_BANDS)
-        return "band count must be 4..32";
-    if (!in_range(c.pitch, 40.0f, 1000.0f))
-        return "pitch must be 40..1000 Hz";
-    if (c.voices < 1 || c.voices > VP330_MAX_VOICES)
-        return "voice count must be 1..8";
-    double pitches[VP330_MAX_VOICES];
-    for (size_t i = 0; i < c.voices; ++i) {
-        if (!in_range(c.intervals[i], -24.0f, 24.0f))
-            return "voice intervals must be -24..24 semitones";
-        pitches[i] = (double)c.pitch * exp2((double)c.intervals[i] / 12.0);
-        if (pitches[i] < 40.0 || pitches[i] > 1000.0)
-            return "every carrier note must be 40..1000 Hz";
-        for (size_t j = 0; j < i; ++j)
-            if (c.intervals[i] == c.intervals[j])
-                return "carrier intervals must be distinct";
-    }
-    if (!in_range(c.mix, 0.0f, 1.0f) || !in_range(c.formant, -12.0f, 12.0f))
-        return "mix must be 0..1 and formant -12..12 semitones";
-    if (c.wave != VP330_SAW && c.wave != VP330_SQUARE && c.wave != VP330_BLEND)
-        return "invalid carrier waveform";
-    if (c.high_hz == 0.0f)
-        c.high_hz = fminf(8000.0f, 0.42f * (float)c.sample_rate);
-    if (!in_range(c.low_hz, 50.0f, c.high_hz * 0.5f) ||
-        !in_range(c.high_hz, 100.0f, 0.45f * (float)c.sample_rate))
-        return "bands need at least an octave of span, within 50 Hz..0.45*rate";
-    if (!in_range(c.attack_ms, 0.5f, 100.0f) ||
-        !in_range(c.release_ms, 1.0f, 500.0f))
-        return "attack must be 0.5..100 ms and release 1..500 ms";
-    if (!in_range(c.gate, 0.0f, 0.2f) ||
-        !in_range(c.noise, 0.0f, 1.0f) ||
-        !in_range(c.gain, 0.0f, 10.0f))
-        return "gate must be 0..0.2, noise 0..1, gain 0..10";
+    if (c.sample_rate < VP330_MIN_RATE || c.sample_rate > VP330_MAX_RATE)
+        return "sample rate must be 16000..96000 Hz for the ten-band bank";
+    if (!in_range(c.pitch, 40, 1000)) return "pitch must be 40..1000 Hz";
+    if (c.voices < 1 || c.voices > VP330_MAX_VOICES) return "voice count must be 1..8";
+    if (!valid_levels(c.tone, c.gate, c.gain, c.mix, c.formant))
+        return "tone and mix must be 0..1, gate 0..0.2, gain 0..10, formant -12..12";
+    if (c.ensemble != 0 && c.ensemble != 1) return "ensemble must be 0 or 1";
 
     memset(v, 0, sizeof(*v));
     v->cfg = c;
     v->hop = (size_t)c.sample_rate / 1000;
-    v->lanes = (c.bands + VW - 1) / VW * VW;
-    v->rng = 0x7f4a7c15u;
-    v->voice_scale = 1.0f / sqrtf((float)c.voices);
-    for (size_t i = 0; i < c.voices; ++i)
-        v->osc[i] = make_oscillator(pitches[i], c.sample_rate);
-    v->attack = time_coefficient(c.attack_ms, c.sample_rate, v->hop);
-    v->release = time_coefficient(c.release_ms, c.sample_rate, v->hop);
-    v->gate_q = quantize_envelope(c.gate);
-
-    /* Target -3 dB at the geometric midpoint between adjacent band centers.
-     * Use the digital response to avoid excessive bandwidth near Nyquist. */
-    const double spacing = log((double)c.high_hz / (double)c.low_hz) / (double)(c.bands - 1);
-    const double half_step = exp(spacing / 2.0);
-    const double crossover_q = sqrt(sqrt(2.0) - 1.0);
-    formant_map(v);
-    for (size_t i = 0; i < c.bands; ++i) {
-        double center = (double)c.low_hz * exp(spacing * (double)i);
-        double w = 2 * PI * center / c.sample_rate;
-        double below = w / half_step, above = w * half_step;
-        double lo = i ? (cos(below) - cos(w)) / sin(below) : 0.0;
-        double hi = i + 1 < c.bands ? (cos(w) - cos(above)) / sin(above) : 0.0;
-        double alpha = (i && i + 1 < c.bands ? sqrt(lo * hi) : lo + hi) / crossover_q;
-        double norm = 1.0 / (1.0 + alpha);
-        v->center[i] = (float)center;
-        v->coeff.b0[i] = (float)(alpha * norm);
-        v->coeff.feedback[i] = (float)(2.0 * cos(w) * norm - 1.0);
-        v->coeff.stiffness[i] = (float)(-4.0 * sin(w / 2) * sin(w / 2) * norm);
-        /* Hold peaks for at least half a cycle to reduce ripple without slowing the attack. */
-        v->hold_len[i] = (size_t)ceil(0.5 * c.sample_rate / (center * (double)v->hop));
+    v->voice_scale = 1 / sqrtf((float)c.voices);
+    for (size_t i = 0; i < c.voices; ++i) {
+        if (!in_range(c.intervals[i], -24, 24)) return "voice intervals must be -24..24 semitones";
+        double hz = (double)c.pitch * exp2((double)c.intervals[i] / 12);
+        if (hz < 40 || hz > 1000) return "every carrier note must be 40..1000 Hz";
+        for (size_t j = 0; j < i; ++j)
+            if (c.intervals[i] == c.intervals[j]) return "carrier intervals must be distinct";
+        v->osc[i] = make_oscillator(hz, c.sample_rate);
     }
-    calibrate_carrier(v);
+
+    for (size_t i = 0; i < VP330_BANDS; ++i) {
+        double scale = 1 / (filters[i].nf * 1e-9 * c.sample_rate);
+        double lo = scale * sqrt((1.0 / 33000 + 1.0 / 1200) / 220000);
+        double hi = scale * sqrt((1.0 / 27000 + 1.0 / 1000) / 180000);
+        if (hi >= PI || !bandpass(&v->first, i, lo, scale / 220000, lo, hi) ||
+            !bandpass(&v->second, i, hi, scale / 180000, lo, hi))
+            return "unstable or out-of-range filter";
+        v->trim[i] = (float)(56 / filters[i].r21_k);
+    }
+    double dt = 1.0 / c.sample_rate;
+    v->detector.discharge = (float)(dt / (470000 * 22e-9));
+    v->detector.charge = (float)(dt / (100000 * 22e-9));
+    v->detector.smooth = (float)(dt / (100000 * 33e-9));
+    v->detector.follow = v->detector.charge - v->detector.smooth;
+    v->decay = (float)exp(-(double)v->hop * dt / (4.7e6 * 100e-9));
+    microphone_filters(v);
+    formant_map(v);
+    if (c.ensemble) init_ensemble(v);
     return NULL;
+}
+
+/* AGH19 8' ramp: add curvature and integrate the same triangular antialiasing kernel. */
+static inline float ramp(float p, float dt, float inv_dt)
+{
+    float y = (2 * p - 1) + (p * (1 - p) - (1 + dt * dt) / 6);
+    if (p < dt) {
+        float a = 1 - p * inv_dt;
+        y += a * a * (1 + dt * a / 3);
+    } else if (p > 1 - dt) {
+        float a = 1 - (1 - p) * inv_dt;
+        y -= a * a * (1 - dt * a / 3);
+    }
+    return y;
+}
+
+/* At high pitches only a few partials fit. Exclude all images above Nyquist. */
+static void harmonic_block(vp330_oscillator_t *o, float *x, size_t n, float from, float delta)
+{
+    double s[HARMONICS], c[HARMONICS];
+    size_t count = INT32_MAX / o->phase_inc;
+    for (size_t h = 1; h <= count; ++h) {
+        double a = PI * (double)h;
+        double w = a * o->phase_inc * 0x1p-32;
+        double sinc = sin(w) / w;
+        s[h - 1] = -2 * sinc * sinc / a;
+        c[h - 1] = -sinc * sinc / (a * a);
+    }
+    for (size_t j = 0; j < n; ++j) {
+        double p = 2 * PI * o->phase * 0x1p-32;
+        double co = cos(p), a = 0, b = 0, u = 0, v = 0;
+        for (size_t h = count; h; --h) {
+            double sn = s[h - 1] + 2 * co * a - b, cs = c[h - 1] + 2 * co * u - v;
+            b = a; a = sn;
+            v = u; u = cs;
+        }
+        x[j] += (from + (float)(j + 1) * delta) * (float)(sin(p) * a + co * u - v);
+        o->phase += o->phase_inc;
+    }
+}
+
+static void oscillator_block(vp330_oscillator_t *o, float *x, size_t n, float from, float to)
+{
+    from *= o->level;
+    float delta = (to * o->level - from) / (float)n;
+    if (o->phase_inc > INT32_MAX / HARMONICS) {
+        harmonic_block(o, x, n, from, delta);
+        return;
+    }
+    uint32_t phase = o->phase;
+    for (size_t j = 0; j < n; ++j) {
+        float y = ramp((float)phase * 0x1p-32f, o->dt, o->inv_dt);
+        x[j] += (from + (float)(j + 1) * delta) * y;
+        phase += o->phase_inc;
+    }
+    o->phase = phase;
+}
+
+static void carrier_block(vp330_t *v, float *x, size_t n)
+{
+    memset(x, 0, n * sizeof(*x));
+    for (size_t i = 0; i < v->cfg.voices; ++i)
+        oscillator_block(&v->osc[i], x, n, v->voice_scale, v->voice_scale);
 }
 
 vp330_controls_t vp330_controls_defaults(void)
 {
     vp330_config_t c = vp330_defaults();
-    return (vp330_controls_t){c.wave, c.attack_ms, c.release_ms, c.gate, c.noise, c.gain, c.mix, c.formant, 0};
-}
-
-static inline float random_noise(uint32_t *rng)
-{
-    *rng ^= *rng << 13;
-    *rng ^= *rng >> 17;
-    *rng ^= *rng << 5;
-    return (float)(*rng >> 8) * (2.0f / 16777215.0f) - 1.0f;
-}
-
-/* Measure each note and the noise once to avoid calibration during playback. */
-static void measure_power(const vp330_t *v, size_t warmup, vp330_oscillator_t osc,
-                          vp330_wave_t wave, int noise, float *out)
-{
-    vp330_bank_t bank = {0};
-    uint32_t rng = 0x7f4a7c15u;
-    float x[VP330_MAX_HOP], measured[VP330_MAX_BANDS];
-    double energy[VP330_MAX_BANDS] = {0};
-    size_t measure = (size_t)v->cfg.sample_rate * 3 / 10;
-    for (int measuring = 0; measuring <= 1; ++measuring) {
-        size_t left = measuring ? measure : warmup;
-        while (left) {
-            size_t n = left < v->hop ? left : v->hop;
-            if (noise) {
-                for (size_t j = 0; j < n; ++j) x[j] = random_noise(&rng);
-            } else {
-                oscillator_block(&osc, wave, x, n, 0);
-            }
-            bank_measure(&v->coeff, &bank, x, n, v->lanes, measured, 1);
-            if (measuring)
-                for (size_t i = 0; i < v->cfg.bands; ++i) energy[i] += (double)measured[i];
-            left -= n;
-        }
-    }
-    for (size_t i = 0; i < v->cfg.bands; ++i) out[i] = (float)(energy[i] / (double)measure);
+    return (vp330_controls_t){c.tone, c.gate, c.gain, c.mix, c.formant, 0};
 }
 
 const char *vp330_instrument_init(vp330_instrument_t *k, const vp330_config_t *config)
@@ -515,45 +278,20 @@ const char *vp330_instrument_init(vp330_instrument_t *k, const vp330_config_t *c
     memset(k, 0, sizeof(*k));
     const char *error = vp330_init(&k->v, &c);
     if (error) return error;
-    memset(&k->v.carrier, 0, sizeof(k->v.carrier));
-    /* Use the filter decay time or 5 ms, whichever is longer. */
-    double minimum = exp(-(double)k->v.hop / (0.005 * c.sample_rate));
-    for (size_t i = 0; i < c.bands; ++i) {
-        double radius = pole_radius(&k->v.coeff, i);
-        k->power_decay[i] = (float)fmax(minimum, pow(radius, (double)k->v.hop));
-    }
-    k->previous_wave = c.wave;
-    k->previous_noise = c.noise;
     k->previous_gain = c.gain;
     k->previous_mix = c.mix;
     for (size_t i = 0; i < VP330_KEY_SLOTS; ++i) k->keys[i].note = -1;
-    size_t warmup = calibration_warmup(&k->v);
-    for (int note = VP330_FIRST_NOTE; note <= VP330_LAST_NOTE; ++note) {
-        size_t i = (size_t)(note - VP330_FIRST_NOTE);
-        k->notes[i] = make_oscillator(440.0 * exp2((note - 69) / 12.0), c.sample_rate);
-        for (int wave = VP330_SAW; wave <= VP330_BLEND; ++wave)
-            measure_power(&k->v, warmup, k->notes[i], (vp330_wave_t)wave, 0, k->power[wave][i]);
-    }
-    measure_power(&k->v, warmup, k->notes[0], VP330_SAW, 1, k->noise_power);
+    for (int note = VP330_FIRST_NOTE; note <= VP330_LAST_NOTE; ++note)
+        k->notes[note - VP330_FIRST_NOTE] = make_oscillator(440 * exp2((note - 69) / 12.0), c.sample_rate);
     return NULL;
 }
 
 int vp330_instrument_controls(vp330_instrument_t *k, const vp330_controls_t *c)
 {
-    if ((c->wave != VP330_SAW && c->wave != VP330_SQUARE && c->wave != VP330_BLEND) ||
-        !in_range(c->attack_ms, 0.5f, 100.0f) || !in_range(c->release_ms, 1, 500) ||
-        !in_range(c->gate, 0, 0.2f) || !in_range(c->noise, 0, 1) ||
-        !in_range(c->gain, 0, 10) || !in_range(c->mix, 0, 1) || !in_range(c->formant, -12, 12))
-        return 0;
+    if (!valid_levels(c->tone, c->gate, c->gain, c->mix, c->formant)) return 0;
     vp330_t *v = &k->v;
-    if (c->attack_ms != v->cfg.attack_ms) v->attack = time_coefficient(c->attack_ms, v->cfg.sample_rate, v->hop);
-    if (c->release_ms != v->cfg.release_ms) v->release = time_coefficient(c->release_ms, v->cfg.sample_rate, v->hop);
-    v->cfg.attack_ms = c->attack_ms;
-    v->cfg.release_ms = c->release_ms;
-    v->cfg.wave = c->wave;
+    v->cfg.tone = c->tone;
     v->cfg.gate = c->gate;
-    v->gate_q = quantize_envelope(c->gate);
-    v->cfg.noise = c->noise;
     v->cfg.gain = c->gain;
     v->cfg.mix = c->mix;
     if (v->cfg.formant != c->formant) {
@@ -609,135 +347,246 @@ void vp330_instrument_note_on(vp330_instrument_t *k, int note, float velocity)
     same->age = ++k->age;
 }
 
-static inline float lerp(float a, float b, float t) { return a + (b - a) * t; }
-
 static void keyboard_carrier(vp330_instrument_t *k, float *x)
 {
-    vp330_t *v = &k->v;
-    size_t n = v->hop;
-    float tone[VP330_MAX_HOP], old[VP330_MAX_HOP], power[VP330_MAX_BANDS] = {0};
-    float before = 0, after = 0, weight = 0;
-    float ms = 1000.0f * (float)n / (float)v->cfg.sample_rate;
-    float inv_n = 1.0f / (float)n;
+    size_t n = k->v.hop;
+    float before = 0, after = 0;
+    float ms = 1000 * (float)n / (float)k->v.cfg.sample_rate;
     memset(x, 0, n * sizeof(*x));
     for (size_t i = 0; i < VP330_KEY_SLOTS; ++i) {
         vp330_key_t *s = &k->keys[i];
         if (s->note < 0) continue;
         float from = s->level;
         float to = s->target > from ? fminf(s->target, from + ms / 5) : fmaxf(s->target, from - ms / 20);
-        if (from > 0 || to > 0) {
-            if (from == 1 && to == 1 && k->previous_wave == v->cfg.wave) {
-                oscillator_block(&s->osc, v->cfg.wave, x, n, 1);
-            } else {
-                vp330_oscillator_t previous = s->osc;
-                oscillator_block(&s->osc, v->cfg.wave, tone, n, 0);
-                if (k->previous_wave != v->cfg.wave) {
-                    oscillator_block(&previous, k->previous_wave, old, n, 0);
-                    for (size_t j = 0; j < n; ++j) tone[j] = lerp(old[j], tone[j], (float)(j + 1) * inv_n);
-                }
-                for (size_t j = 0; j < n; ++j) x[j] += tone[j] * lerp(from, to, (float)(j + 1) * inv_n);
-            }
-            before += from * from;
-            after += to * to;
-            float w = (from * from + to * to) * 0.5f;
-            const float *p = k->power[v->cfg.wave][s->note - VP330_FIRST_NOTE];
-            for (size_t b = 0; b < v->cfg.bands; ++b) power[b] += w * p[b];
-            weight += w;
-        }
+        oscillator_block(&s->osc, x, n, from, to);
+        before += from * from;
+        after += to * to;
         s->level = to;
-        if (to == 0 && s->target == 0) s->note = -1;
+        if (to == 0) s->note = -1;
     }
+    float a = 1 / fmaxf(1, sqrtf(before)), b = 1 / fmaxf(1, sqrtf(after));
+    k->key_level = fminf(1, sqrtf(after));
+    if (a != 1 || b != 1)
+        for (size_t j = 0; j < n; ++j)
+            x[j] *= lerp(a, b, (float)(j+1) / (float)n);
+}
 
-    float a = sqrtf(before), b = sqrtf(after);
-    float tone0 = (1 - k->previous_noise) / fmaxf(1, a);
-    float tone1 = (1 - v->cfg.noise) / fmaxf(1, b);
-    float noise0 = k->previous_noise * fminf(1, a);
-    float noise1 = v->cfg.noise * fminf(1, b);
-    if (tone0 == tone1 && noise0 == noise1) {
-        if (noise1 > 0) {
-            for (size_t j = 0; j < n; ++j) x[j] = x[j] * tone1 + random_noise(&v->rng) * noise1;
-        } else if (tone1 != 1) {
-            for (size_t j = 0; j < n; ++j) x[j] *= tone1;
-        }
-    } else {
-        for (size_t j = 0; j < n; ++j) {
-            float t = (float)(j + 1) * inv_n;
-            float noise = noise0 > 0 || noise1 > 0 ? random_noise(&v->rng) : 0;
-            x[j] = x[j] * lerp(tone0, tone1, t) + noise * lerp(noise0, noise1, t);
-        }
-    }
-    k->previous_wave = v->cfg.wave;
-    k->previous_noise = v->cfg.noise;
+#if VP330_NEON
+#define VW 4
+typedef float32x4_t vf;
+static inline vf vf_load(const float *p) { return vld1q_f32(p); }
+static inline void vf_store(float *p, vf x) { vst1q_f32(p, x); }
+static inline vf vf_set(float x) { return vdupq_n_f32(x); }
+static inline vf vf_mul(vf a, vf b) { return vmulq_f32(a, b); }
+static inline vf vf_madd(vf a, vf b, vf c) { return vmlaq_f32(a, b, c); }
+static inline vf vf_sub(vf a, vf b) { return vsubq_f32(a, b); }
+static inline vf vf_max(vf a, vf b) { return vmaxq_f32(a, b); }
+static inline vf vf_min(vf a, vf b) { return vminq_f32(a, b); }
+static inline vf vf_clean(vf x)
+{
+    vf a = vabsq_f32(x);
+    return vbslq_f32(vandq_u32(vcgtq_f32(a, vf_set(STATE_FLOOR)),
+                               vcltq_f32(a, vf_set(1e20f))), x, vf_set(0));
+}
+static inline float vf_hsum(vf x)
+{
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return vaddvq_f32(x);
+#else
+    float32x2_t half = vadd_f32(vget_low_f32(x), vget_high_f32(x));
+    return vget_lane_f32(half, 0) + vget_lane_f32(half, 1);
+#endif
+}
+#else
+#define VW 1
+typedef float vf;
+static inline vf vf_load(const float *p) { return *p; }
+static inline void vf_store(float *p, vf x) { *p = x; }
+static inline vf vf_set(float x) { return x; }
+static inline vf vf_mul(vf a, vf b) { return a * b; }
+static inline vf vf_madd(vf a, vf b, vf c) { return a + b * c; }
+static inline vf vf_sub(vf a, vf b) { return a - b; }
+static inline vf vf_max(vf a, vf b) { return fmaxf(a, b); }
+static inline vf vf_min(vf a, vf b) { return fminf(a, b); }
+static inline vf vf_clean(vf x)
+{
+    float a = fabsf(x);
+    return a > STATE_FLOOR && a < 1e20f ? x : 0.0f;
+}
+static inline float vf_hsum(vf x) { return x; }
+#endif
 
-    /* Normalize the spectrum without changing the release envelope. */
-    float tonal = (1 - v->cfg.noise) * (1 - v->cfg.noise);
-    float noisy = v->cfg.noise * v->cfg.noise;
-    const float floor_power = 1.0f / (MAX_CARRIER_GAIN * MAX_CARRIER_GAIN);
-    for (size_t i = 0; i < v->cfg.bands; ++i) {
-        float expected = weight > 0 ? tonal * (power[i] / weight) + noisy * k->noise_power[i] : 0;
-        /* Smooth falling power before inversion. A gain ramp can amplify the filter tail. */
-        expected = fmaxf(floor_power, expected);
-        for (size_t stage = 0; stage < 2; ++stage) {
-            float *memory = &k->residual_power[stage][i];
-            expected += k->power_decay[i] * fmaxf(0, *memory - expected);
-            *memory = expected;
+typedef struct {
+    vf b0, u, feedback, stiffness, p, q;
+} section_t;
+
+static inline section_t load_section(const vp330_coefficients_t *c, const vp330_stage_t *s, size_t i)
+{
+    return (section_t){vf_load(c->b0 + i), vf_load(c->u + i),
+                       vf_load(c->feedback + i), vf_load(c->stiffness + i),
+                       vf_load(s->p + i), vf_load(s->q + i)};
+}
+
+/* p = s1, q = s1 + s2 keeps the low bands in tune even at 96 kHz. */
+static inline vf tick(section_t *s, vf x)
+{
+    vf y = vf_madd(s->p, s->b0, x);
+    s->p = vf_madd(vf_madd(s->q, s->u, x), s->feedback, y);
+    s->q = vf_madd(s->q, s->stiffness, y);
+    return y;
+}
+
+static inline void store_section(vp330_stage_t *s, size_t i, section_t b)
+{
+    vf_store(s->p + i, vf_clean(b.p));
+    vf_store(s->q + i, vf_clean(b.q));
+}
+
+typedef struct {
+    vf x, y, z;
+} detector_state_t;
+
+/* D1 charges C5. C6 sees the buffered C7 voltage, not ground. */
+static inline vf detect(detector_state_t *d, const vp330_detector_t *c, vf input)
+{
+    vf xy = vf_sub(d->x, d->y), yz = vf_sub(d->y, d->z);
+    vf x = vf_madd(vf_mul(d->x, vf_set(1 - c->discharge)), vf_set(-c->charge), xy);
+    d->x = vf_min(vf_set(1), vf_max(x, vf_sub(input, vf_set(DIODE_DROP))));
+    d->y = vf_madd(vf_madd(d->y, vf_set(c->smooth), xy), vf_set(c->follow), yz);
+    d->z = vf_madd(d->z, vf_set(c->charge), yz);
+    return vf_min(vf_set(1), vf_max(vf_set(0), d->z));
+}
+
+typedef float controls_t[VP330_MAX_HOP][VP330_LANES];
+
+/* Interleave all three NEON vectors, or five scalar bands to limit spills. */
+#define GROUPS (VP330_NEON ? 3 : 5)
+_Static_assert(((VP330_BANDS - 1) / (GROUPS * VW) + 1) * GROUPS * VW <= VP330_LANES,
+               "bank storage must include the final group");
+
+static void analyze(vp330_t *restrict v, const float *restrict input, controls_t duty)
+{
+    vp330_detector_t *d = &v->detector;
+    for (size_t base = 0; base < VP330_BANDS; base += GROUPS * VW) {
+        section_t a[GROUPS], b[GROUPS];
+        detector_state_t s[GROUPS];
+        for (size_t g = 0; g < GROUPS; ++g) {
+            size_t i = base + g * VW;
+            a[g] = load_section(&v->first, &v->modulator.first, i);
+            b[g] = load_section(&v->second, &v->modulator.second, i);
+            s[g] = (detector_state_t){vf_load(d->peak + i), vf_load(d->junction + i), vf_load(d->output + i)};
         }
-        if (weight > 0)
-            v->carrier_gain[i] = (i & 1 ? -1.0f : 1.0f) / sqrtf(expected);
+        for (size_t j = 0; j < v->hop; ++j) {
+            for (size_t g = 0; g < GROUPS; ++g) {
+                vf y = tick(&b[g], tick(&a[g], vf_set(input[j])));
+                vf_store(duty[j] + base + g * VW, detect(&s[g], d, y));
+            }
+        }
+        for (size_t g = 0; g < GROUPS; ++g) {
+            size_t i = base + g * VW;
+            store_section(&v->modulator.first, i, a[g]);
+            store_section(&v->modulator.second, i, b[g]);
+            vf_store(d->peak + i, vf_clean(s[g].x));
+            vf_store(d->junction + i, vf_clean(s[g].y));
+            vf_store(d->output + i, vf_clean(s[g].z));
+        }
     }
 }
 
-/* Sum the SIMD lanes once per sample after all bands contribute. */
-static void carrier_mix(const vp330_coefficients_t *restrict c, vp330_bank_t *restrict b,
-                        const float *restrict x, size_t n, size_t lanes,
-                        const float *restrict from, const float *restrict delta, float *restrict sums)
+static void shift_formants(const vp330_t *v, controls_t duty)
 {
-    const float inv_n = 1.0f / (float)n;
-#if VP330_NEON
-    memset(sums, 0, n * VW * sizeof(*sums));
-    size_t i = 0;
-    for (; i + 2 * VW <= lanes; i += 2 * VW) {
-        block_t a = load_block(c, b, i), b2 = load_block(c, b, i + VW);
-        vf ga = vf_load(from + i), da = vf_load(delta + i);
-        vf gb = vf_load(from + i + VW), db = vf_load(delta + i + VW);
-        for (size_t j = 0; j < n; ++j) {
-            vf y = tick(&a, x[j]), z = tick(&b2, x[j]);
-            vf t = vf_set((float)(j + 1) * inv_n);
-            vf g = vf_madd(ga, da, t), h = vf_madd(gb, db, t);
-            vf sum = vf_madd(vf_load(sums + j * VW), y, g);
-            vf_store(sums + j * VW, vf_madd(sum, z, h));
+    for (size_t j = 0; j < v->hop; ++j) {
+        float shifted[VP330_BANDS];
+        for (size_t i = 0; i < VP330_BANDS; ++i) {
+            int k = v->formant_src[i];
+            float a = k >= 0 && k < VP330_BANDS ? duty[j][k] : 0;
+            float b = k >= -1 && k + 1 < VP330_BANDS ? duty[j][k + 1] : 0;
+            shifted[i] = lerp(a, b, v->formant_frac[i]);
         }
-        store_block(b, i, a);
-        store_block(b, i + VW, b2);
+        memcpy(duty[j], shifted, sizeof(shifted));
     }
-    for (; i < lanes; i += VW) {
-        block_t s = load_block(c, b, i);
-        vf gain = vf_load(from + i), d = vf_load(delta + i);
-        for (size_t j = 0; j < n; ++j) {
-            vf y = tick(&s, x[j]);
-            vf g = vf_madd(gain, d, vf_set((float)(j + 1) * inv_n));
-            vf_store(sums + j * VW, vf_madd(vf_load(sums + j * VW), y, g));
+}
+
+/* IC38 switches between the two resonators. Use its duty, not a sampled PWM clock. */
+static void synthesize(vp330_t *restrict v, const float *restrict carrier, controls_t duty, float *restrict out)
+{
+    for (size_t base = 0; base < VP330_BANDS; base += GROUPS * VW) {
+        section_t a[GROUPS], b[GROUPS];
+        for (size_t g = 0; g < GROUPS; ++g) {
+            a[g] = load_section(&v->first, &v->carrier.first, base + g * VW);
+            b[g] = load_section(&v->second, &v->carrier.second, base + g * VW);
         }
-        store_block(b, i, s);
-    }
-#else
-    for (size_t j = 0; j < n; ++j) {
-        vf acc = vf_set(0);
-        for (size_t i = 0; i < lanes; i += VW) {
-            block_t s = load_block(c, b, i);
-            vf y = tick(&s, x[j]);
-            vf_store(b->first.s1 + i, s.p1);
-            vf_store(b->first.s2 + i, s.q1);
-            vf_store(b->second.s1 + i, s.p2);
-            vf_store(b->second.s2 + i, s.q2);
-            vf g = vf_madd(vf_load(from + i), vf_load(delta + i), vf_set((float)(j + 1) * inv_n));
-            acc = vf_madd(acc, y, g);
+        for (size_t j = 0; j < v->hop; ++j) {
+            vf sum = vf_set(0);
+            for (size_t g = 0; g < GROUPS; ++g) {
+                vf y = tick(&a[g], vf_set(carrier[j]));
+                vf z = tick(&b[g], vf_mul(y, vf_load(duty[j] + base + g * VW)));
+                sum = vf_madd(sum, vf_load(v->trim + base + g * VW), z);
+            }
+            out[j] = (base ? out[j] : 0) + vf_hsum(sum);
         }
-        vf_store(sums + j * VW, acc);
+        for (size_t g = 0; g < GROUPS; ++g) {
+            store_section(&v->carrier.first, base + g * VW, a[g]);
+            store_section(&v->carrier.second, base + g * VW, b[g]);
+        }
     }
-    for (size_t i = 0; i < lanes; i += VW)
-        store_block(b, i, load_block(c, b, i));
-#endif
+}
+
+_Static_assert((VP330_DELAY_SIZE & (VP330_DELAY_SIZE - 1)) == 0, "delay must be a power of two");
+_Static_assert(VP330_DELAY_SIZE > VP330_MAX_RATE * 13 / 1000 + 1, "delay too short");
+
+/* ETH16: two LFOs driving two delay lines per output. Depths are in seconds. */
+static void delay_targets(const vp330_ensemble_t *e, int rate, float *delay)
+{
+    double a = 0.0014 * sin(e->phase[0]), b = 0.0014 * cos(e->phase[0]);
+    double c = 0.00024 * sin(e->phase[1]), d = 0.00024 * cos(e->phase[1]);
+    delay[0] = (float)(rate * (0.011 + a + c));
+    delay[1] = (float)(rate * (0.011 - a - c));
+    delay[2] = (float)(rate * (0.011 + b - d));
+    delay[3] = (float)(rate * (0.011 - b + d));
+}
+
+static void init_ensemble(vp330_t *v)
+{
+    vp330_ensemble_t *e = &v->ensemble;
+    delay_targets(e, v->cfg.sample_rate, e->delay);
+    e->cutoff = (float)-expm1(-2 * PI * 6500 / v->cfg.sample_rate);
+}
+
+static inline float tap(const vp330_ensemble_t *e, float delay)
+{
+    size_t n = (size_t)delay;
+    size_t pos = e->pos - n;
+    return lerp(e->line[pos & (VP330_DELAY_SIZE - 1)], e->line[(pos - 1) & (VP330_DELAY_SIZE - 1)],
+                delay - (float)n);
+}
+
+static void ensemble(vp330_t *v, const float *wet)
+{
+    vp330_ensemble_t *e = &v->ensemble;
+    double step = 2 * PI * (double)v->hop / v->cfg.sample_rate;
+    e->phase[0] += 0.65 * step;
+    e->phase[1] += 6 * step;
+    for (int i = 0; i < 2; ++i)
+        if (e->phase[i] >= 2 * PI) e->phase[i] -= 2 * PI;
+    float next[4];
+    delay_targets(e, v->cfg.sample_rate, next);
+    float inv = 1 / (float)v->hop;
+    for (size_t j = 0; j < v->hop; ++j) {
+        float t = (float)(j + 1) * inv;
+        e->line[e->pos] = wet[j];
+        float delayed[4];
+        for (int i = 0; i < 4; ++i) delayed[i] = tap(e, lerp(e->delay[i], next[i], t));
+        e->pos = (e->pos + 1) & (VP330_DELAY_SIZE - 1);
+        for (int i = 0; i < 2; ++i) {
+            float sum = delayed[2 * i] + delayed[2 * i + 1];
+            e->lowpass[i] += e->cutoff * (sum - e->lowpass[i]);
+        }
+        v->left[j] = 0.68f * wet[j] + 0.4f * e->lowpass[0];
+        v->right[j] = 0.68f * wet[j] + 0.4f * e->lowpass[1];
+    }
+    memcpy(e->delay, next, sizeof(next));
+    for (int i = 0; i < 2; ++i) e->lowpass[i] = clean(e->lowpass[i]);
 }
 
 /* The limiter has unit slope at the knee and approaches full scale. */
@@ -752,81 +601,79 @@ static inline float soft_limit(float x)
     return copysignf(magnitude, x);
 }
 
-/* Interpolate on a log frequency scale. Fade to zero outside the bank. */
-static float shifted_envelope(const vp330_t *v, const uint16_t *envelope, size_t i)
+static void microphone(vp330_t *v, float *speech, float *consonants)
 {
-    int lo = v->formant_src[i], hi = lo + 1, bands = (int)v->cfg.bands;
-    float a = lo >= 0 && lo < bands ? (float)envelope[lo] : 0.0f;
-    float b = hi >= 0 && hi < bands ? (float)envelope[hi] : 0.0f;
-    return a + (b - a) * v->formant_frac[i];
+    float peak = v->level * v->decay;
+    for (size_t j = 0; j < v->hop; ++j)
+        peak = fmaxf(peak, fabsf(v->in_buf[j]));
+    v->level = clean(peak);
+    /* IC5 gain and both MFB peak gains, in units of the PWM full scale. */
+    float gain = (1.5f * (220.0f / 66) * (180.0f / 54)) / (v->level + COMPANDER_KNEE);
+    for (size_t j = 0; j < v->hop; ++j) {
+        float x = v->in_buf[j];
+        speech[j] = filter(&v->emphasis, x * gain);
+        for (int i = 0; i < 4; ++i) x = filter(&v->bypass[i], x);
+        consonants[j] = x;
+    }
+    v->emphasis.s1 = clean(v->emphasis.s1);
+    for (int i = 0; i < 4; ++i) {
+        v->bypass[i].s1 = clean(v->bypass[i].s1);
+        v->bypass[i].s2 = clean(v->bypass[i].s2);
+    }
 }
 
 static void process_hop(vp330_t *v, vp330_instrument_t *keys)
 {
-    const size_t n = v->hop, lanes = v->lanes;
-    float *peaks = v->hold[v->hold_pos];
-    uint16_t gated[VP330_MAX_BANDS] = {0}, smoothed[VP330_MAX_BANDS];
-    float next_gain[VP330_MAX_BANDS] = {0}, delta[VP330_MAX_BANDS] = {0};
-    float carrier[VP330_MAX_HOP], sums[VP330_MAX_HOP * VW];
-    bank_measure(&v->coeff, &v->modulator, v->in_buf, n, lanes, peaks, 0);
-
-    for (size_t i = 0; i < v->cfg.bands; ++i) {
-        float peak = peaks[i];
-        for (size_t r = 1; r < v->hold_len[i]; ++r)
-            peak = fmaxf(peak, v->hold[(v->hold_pos - r) & (VP330_HOLD_SLOTS - 1)][i]);
-        float e = v->envelope[i];
-        e += (peak - e) * (peak > e ? v->attack : v->release);
-        e = e > STATE_FLOOR && e < 1e20f ? e : 0.0f;
-        v->envelope[i] = e;
-        gated[i] = quantize_envelope(e);
-    }
-    v->hold_pos = (v->hold_pos + 1) & (VP330_HOLD_SLOTS - 1);
-
-    neon_sub(gated, gated, lanes, v->gate_q);
-    neon_avg_round(gated, v->previous_gate, smoothed, lanes);
-    memcpy(v->previous_gate, gated, lanes * sizeof(*gated));
-
+    size_t n = v->hop;
+    float speech[VP330_MAX_HOP], consonants[VP330_MAX_HOP], carrier[VP330_MAX_HOP], wet[VP330_MAX_HOP];
+    controls_t duty;
+    microphone(v, speech, consonants);
+    analyze(v, speech, duty);
+    if (v->cfg.formant != 0) shift_formants(v, duty);
     if (keys) keyboard_carrier(keys, carrier);
-    if (v->cfg.formant == 0.0f) {
-        for (size_t i = 0; i < lanes; ++i)
-            next_gain[i] = ((float)smoothed[i] / 65535.0f) * v->carrier_gain[i];
-    } else {
-        for (size_t i = 0; i < v->cfg.bands; ++i)
-            next_gain[i] = (shifted_envelope(v, smoothed, i) / 65535.0f) * v->carrier_gain[i];
+    else carrier_block(v, carrier, n);
+    synthesize(v, carrier, duty, wet);
+
+    /* R13 and R17 halve the drive; their parallel resistance adds to R18. */
+    const float bank_gain = (220.0f / 66) * (180.0f / (2 * 25.4f)) * 0.5f;
+    float open = v->cfg.gate > 0 ? fminf(1, fmaxf(0, v->level / v->cfg.gate - 1)) : 1;
+    float expansion = open * bank_gain * (v->level + COMPANDER_KNEE);
+    float inv = 1 / (float)n;
+    float tone = open * v->cfg.tone * (keys ? keys->key_level : 1);
+    for (size_t j = 0; j < n; ++j) {
+        float t = (float)(j + 1) * inv;
+        wet[j] = wet[j] * lerp(v->expansion, expansion, t) + consonants[j] * lerp(v->bypass_gain, tone, t);
     }
-    for (size_t i = 0; i < lanes; ++i)
-        delta[i] = next_gain[i] - v->previous_gain[i];
-    if (!keys) carrier_block(v, carrier, n);
-    carrier_mix(&v->coeff, &v->carrier, carrier, n, lanes, v->previous_gain, delta, sums);
-    if (keys && (keys->previous_gain != v->cfg.gain || keys->previous_mix != v->cfg.mix || keys->synth_mix != (float)keys->synth)) {
-        float inv_n = 1.0f / (float)n;
-        float synth = (float)keys->synth;
-        for (size_t j = 0; j < n; ++j) {
-            float t = (float)(j + 1) * inv_n;
-            float gain = lerp(keys->previous_gain, v->cfg.gain, t);
-            float mix = lerp(keys->previous_mix, v->cfg.mix, t);
-            float wet = soft_limit(vf_hsum(vf_load(sums + j * VW)) * gain);
-            float dry = fmaxf(-1.0f, fminf(1.0f, v->in_buf[j]));
-            float vocal = wet * mix + dry * (1.0f - mix);
-            v->out_buf[j] = lerp(vocal, soft_limit(carrier[j] * gain), lerp(keys->synth_mix, synth, t));
+    v->expansion = expansion;
+    v->bypass_gain = tone;
+    if (v->cfg.ensemble) ensemble(v, wet);
+    float gain0 = keys ? keys->previous_gain : v->cfg.gain;
+    float mix0 = keys ? keys->previous_mix : v->cfg.mix;
+    float synth0 = keys ? keys->synth_mix : 0;
+    float synth = keys ? (float)keys->synth : 0;
+    int channels = v->cfg.ensemble ? 2 : 1;
+    for (int i = 0; i < channels; ++i) {
+        float *out = i == 0 ? v->left : v->right;
+        const float *source = v->cfg.ensemble ? out : wet;
+        if (mix0 == 1 && v->cfg.mix == 1 && gain0 == v->cfg.gain && synth0 == 0 && synth == 0) {
+            for (size_t j = 0; j < n; ++j) out[j] = soft_limit(gain0 * source[j]);
+            continue;
         }
+        for (size_t j = 0; j < n; ++j) {
+            float t = (float)(j + 1) * inv;
+            float g = lerp(gain0, v->cfg.gain, t);
+            float mix = lerp(mix0, v->cfg.mix, t);
+            float dry = fminf(1, fmaxf(-1, v->in_buf[j])) * (1 - mix);
+            out[j] = dry + mix * soft_limit(g * source[j]);
+            if (synth != 0 || synth0 != 0)
+                out[j] = lerp(out[j], soft_limit(carrier[j] * g), lerp(synth0, synth, t));
+        }
+    }
+    if (keys) {
         keys->previous_gain = v->cfg.gain;
         keys->previous_mix = v->cfg.mix;
-        keys->synth_mix = synth;
-    } else if (keys && keys->synth) {
-        for (size_t j = 0; j < n; ++j) v->out_buf[j] = soft_limit(carrier[j] * v->cfg.gain);
-    } else {
-        for (size_t j = 0; j < n; ++j)
-            v->out_buf[j] = soft_limit(vf_hsum(vf_load(sums + j * VW)) * v->cfg.gain);
-        if (v->cfg.mix < 1.0f) {
-            float wet = v->cfg.mix, dry = 1.0f - wet;
-            for (size_t j = 0; j < n; ++j) {
-                float x = fmaxf(-1.0f, fminf(1.0f, v->in_buf[j]));
-                v->out_buf[j] = wet * v->out_buf[j] + dry * x;
-            }
-        }
+        keys->synth_mix = (float)keys->synth;
     }
-    memcpy(v->previous_gain, next_gain, lanes * sizeof(*next_gain));
 }
 
 size_t vp330_latency(const vp330_t *v)
@@ -834,35 +681,56 @@ size_t vp330_latency(const vp330_t *v)
     return v->hop;
 }
 
-static void process(vp330_t *v, vp330_instrument_t *keys, const float *input, float *output, size_t n)
+static void process(vp330_t *v, vp330_instrument_t *keys, const float *input,
+                    float *left, float *right, size_t n)
 {
     while (n) {
         size_t count = v->hop - v->pos;
         if (count > n) count = n;
+        /* Read first so either output may replace the input. */
         for (size_t j = 0; j < count; ++j) {
             float x = input[j];
-            v->in_buf[v->pos + j] = isfinite(x) && fabsf(x) > STATE_FLOOR ?
-                fmaxf(-INPUT_LIMIT, fminf(INPUT_LIMIT, x)) : 0.0f;
+            v->in_buf[v->pos+j] = isfinite(x) && fabsf(x) > STATE_FLOOR ?
+                fmaxf(-INPUT_LIMIT, fminf(INPUT_LIMIT, x)) : 0;
         }
-        /* Read the input first to allow in-place processing. */
-        memcpy(output, v->out_buf + v->pos, count * sizeof(*output));
+        if (!right && v->cfg.ensemble) {
+            for (size_t j = 0; j < count; ++j)
+                left[j] = 0.5f * (v->left[v->pos+j] + v->right[v->pos+j]);
+        } else {
+            memcpy(left, v->left + v->pos, count * sizeof(*left));
+            if (right) {
+                memcpy(right, (v->cfg.ensemble ? v->right : v->left) + v->pos, count * sizeof(*right));
+                right += count;
+            }
+        }
         v->pos += count;
         if (v->pos == v->hop) {
             process_hop(v, keys);
             v->pos = 0;
         }
         input += count;
-        output += count;
+        left += count;
         n -= count;
     }
 }
 
 void vp330_process(vp330_t *v, const float *input, float *output, size_t n)
 {
-    process(v, NULL, input, output, n);
+    process(v, NULL, input, output, NULL, n);
+}
+
+void vp330_process_stereo(vp330_t *v, const float *input, float *left, float *right, size_t n)
+{
+    process(v, NULL, input, left, right, n);
 }
 
 void vp330_instrument_process(vp330_instrument_t *k, const float *input, float *output, size_t n)
 {
-    process(&k->v, k, input, output, n);
+    process(&k->v, k, input, output, NULL, n);
+}
+
+void vp330_instrument_process_stereo(vp330_instrument_t *k, const float *input,
+                                     float *left, float *right, size_t n)
+{
+    process(&k->v, k, input, left, right, n);
 }

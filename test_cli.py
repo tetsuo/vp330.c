@@ -10,7 +10,7 @@ import wave
 
 HERE = pathlib.Path(__file__).resolve().parent
 RATE = 16000
-OPTIONS = ["-r", str(RATE), "-b", "17", "-p", "100"]
+OPTIONS = ["-r", str(RATE), "-p", "100"]
 
 
 def invoke(pcm, *args, binary="vp330", valid=True):
@@ -73,16 +73,12 @@ def main():
     assert power(low, lows) > 25 * power(low, highs)
     assert power(high, highs) > 25 * power(high, lows)
 
-    # At 8 kHz, the seventh harmonic (6475 Hz) can alias to 1525 Hz.
-    # Check the output after band calibration and synthesis.
-    # Check after calibration and resynthesis, not just at the oscillator.
-    low_rate = pcm([round(1500 * math.sin(2 * math.pi * 1500 * i / 8000)) for i in range(16000)])
-    for binary in ("vp330", "vp330-scalar"):
-        steady = unpack(invoke(low_rate, "-r", "8000", "-p", "925", "-b", "32",
-                               "-w", "square", "--noise", "0", binary=binary))[8000:]
-        fundamental = amplitude(steady, 925, 8000)
-        alias = amplitude(steady, 1525, 8000)
-        assert fundamental > 10 and alias < 0.01 * fundamental, (fundamental, alias)
+    # A 13 kHz consonant cannot come from the voiced bank alone.
+    hiss = pcm([round(9000 * math.sin(2 * math.pi * 13000 * i / 48000)) for i in range(24000)])
+    with_tone = unpack(invoke(hiss, "-r", "48000"))
+    without = unpack(invoke(hiss, "-r", "48000", "--tone", "0"))
+    assert amplitude(with_tone, 13000, 48000) > 3000
+    assert amplitude(without, 13000, 48000) < 10
 
     scalar = unpack(invoke(source, binary="vp330-scalar"))
     diff = [a - b for a, b in zip(y, scalar)]
@@ -92,8 +88,13 @@ def main():
     print("NEON/scalar maximum PCM difference:", max(map(abs, diff)), "LSB")
 
     assert invoke(source, "--gain", "0") == bytes(len(source))
-    assert invoke(source, "-w", "square") != raw
-    assert invoke(source, "-w", "blend") != raw
+    # Dry audio must remain centered, including the final partial stereo frame.
+    stereo = invoke(source, "--ensemble")
+    assert len(stereo) == 2 * len(source)
+    assert unpack(stereo)[::2] != unpack(stereo)[1::2]
+    assert unpack(invoke(source, "--ensemble", "--mix", "0")) == tuple(v for v in unpack(source) for _ in range(2))
+    assert invoke(source, "--ensemble", "--tail", "50")[:len(stereo)] == stereo
+    assert invoke(source + b"\x01", "--ensemble", valid=False) == stereo
     tail = invoke(source, "--tail", "50")
     assert len(tail) == len(source) + RATE // 10
     assert tail[: len(raw)] == raw
@@ -110,15 +111,19 @@ def main():
     # The 9607 samples leave a partial hop at each test rate.
     rng = random.Random(1)
     broadband = pcm([rng.randint(-20000, 20000) for _ in range(9607)])
-    for rate, bands, carrier in [(8000, 4, "square"), (44100, 13, "blend"), (96000, 32, "saw")]:
-        args = ("-r", str(rate), "-b", str(bands), "-w", carrier, "--tail", "10")
+    for rate in (16000, 44100, 48000, 96000):
+        args = ("-r", str(rate), "--ensemble", "--tail", "10")
         native = unpack(invoke(broadband, *args))
         scalar = unpack(invoke(broadband, *args, binary="vp330-scalar"))
-        assert len(native) == len(scalar) == 9607 + rate // 100
+        assert len(native) == len(scalar) == 2 * (9607 + rate // 100)
         diff = [a - b for a, b in zip(native, scalar)]
         assert max(map(abs, diff)) <= 24
         assert math.sqrt(sum(d * d for d in diff) / len(diff)) <= 3
-    invoke(b"", "-b", "33", valid=False)
+    for option in ("-b", "-w", "--profile", "--low", "--high", "--noise", "--attack", "--release"):
+        invoke(b"", option, "10", valid=False)
+    for rate in ("8000", "15999", "96001"):
+        invoke(b"", "-r", rate, valid=False)
+    invoke(b"", "--tone", "1.01", valid=False)
     invoke(b"", "-p", "nan", valid=False)
     invoke(b"", "-r", "44100.1", valid=False)
     invoke(b"", "--wav", valid=False)
@@ -134,7 +139,7 @@ def main():
     for chord in ("mono", "power", "octave", "minor", "sus4", "maj7", "min7"):
         assert len(invoke(source, "-p", "C3", "--chord", chord)) == len(source)
     assert len(invoke(source, "--intervals", "-0.12,0,0.12")) == len(source)
-    args = ("-p", "C3", "--chord", "maj7", "--formant", "-4.5", "--mix", "0.8", "-w", "blend")
+    args = ("-p", "C3", "--chord", "maj7", "--formant", "-4.5", "--mix", "0.8", "--ensemble")
     native = unpack(invoke(broadband, *args))
     scalar = unpack(invoke(broadband, *args, binary="vp330-scalar"))
     assert max(abs(a - b) for a, b in zip(native, scalar)) <= 24
@@ -158,6 +163,11 @@ def main():
         with wave.open(str(wav), "rb") as f:
             assert (f.getnchannels(), f.getsampwidth(), f.getframerate()) == (1, 2, RATE)
             assert f.readframes(f.getnframes()) == raw
+        invoke(b"", "-i", str(src), "--ensemble", "-o", str(wav), "--wav")
+        with wave.open(str(wav), "rb") as f:
+            assert (f.getnchannels(), f.getsampwidth(), f.getframerate()) == (2, 2, RATE)
+            assert f.getnframes() == len(source) // 2
+            assert f.readframes(f.getnframes()) == stereo
         invoke(b"", "-i", str(src), "-o", str(src), valid=False)
         assert src.read_bytes() == source
         # A hard link to the input must not let the output truncate it.

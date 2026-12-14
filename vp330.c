@@ -41,25 +41,20 @@ static void usage(FILE *f, const char *program)
         "  -o FILE        Raw PCM output (default: stdout)\n"
         "  --wav          Write WAV to -o FILE\n"
         "  --mic          Live microphone input (macOS)\n"
-        "  -r HZ          Sample rate (default: 44100)\n"
+        "  -r HZ          Sample rate (16000-96000, default: 44100)\n"
         "  -p HZ|NOTE     Root pitch (default: 150 Hz)\n"
         "  --chord NAME   mono, octave, power, major, minor, sus4, maj7, min7\n"
         "  --intervals S  Semitone offsets, e.g. 0,4,7\n"
-        "  -w WAVE        saw, square, blend\n"
-        "  -b N           Frequency bands (4-32, default: 16)\n"
-        "  --low HZ       Lowest band center\n"
-        "  --high HZ      Highest band center\n"
-        "  --attack MS    Attack time\n"
-        "  --release MS   Release time\n"
-        "  --gate LEVEL   Gate threshold\n"
-        "  --noise MIX    Carrier noise\n"
+        "  --tone LEVEL   Microphone high-pass mix (0-1)\n"
+        "  --gate LEVEL   Microphone gate threshold\n"
+        "  --ensemble     Stereo ensemble output\n"
         "  --gain GAIN    Wet gain\n"
         "  --mix LEVEL    Dry/wet mix (0-1)\n"
         "  --formant S    Formant shift in semitones\n"
         "  --tail MS      Release tail\n"
         "  -h, --help     Show help\n"
         "\n"
-        "PCM format: mono, signed 16-bit little-endian.\n",
+        "PCM: signed 16-bit little-endian, mono in, mono or interleaved stereo out.\n",
         program);
 }
 
@@ -148,6 +143,10 @@ static int parse_options(options_t *o, int argc, char **argv)
             usage(stdout, argv[0]);
             return 0;
         }
+        if (!strcmp(opt, "--ensemble")) {
+            o->dsp.ensemble = 1;
+            continue;
+        }
         if (!strcmp(opt, "--mic")) {
             o->mic = 1;
             continue;
@@ -173,34 +172,16 @@ static int parse_options(options_t *o, int argc, char **argv)
         } else if (!strcmp(opt, "-r")) {
             if (!parse_int(s, &o->dsp.sample_rate))
                 goto invalid;
-        } else if (!strcmp(opt, "-b")) {
-            int bands;
-            if (!parse_int(s, &bands))
-                goto invalid;
-            o->dsp.bands = (size_t)bands;
-        } else if (!strcmp(opt, "-w")) {
-            if (!strcmp(s, "saw")) o->dsp.wave = VP330_SAW;
-            else if (!strcmp(s, "square")) o->dsp.wave = VP330_SQUARE;
-            else if (!strcmp(s, "blend")) o->dsp.wave = VP330_BLEND;
-            else goto invalid;
         } else if (!strcmp(opt, "-p")) {
             if (!parse_pitch(s, &o->dsp.pitch)) goto invalid;
         } else if (!strcmp(opt, "--chord")) {
             if (!parse_chord(s, &o->dsp)) goto invalid;
         } else if (!strcmp(opt, "--intervals")) {
             if (!parse_intervals(s, &o->dsp)) goto invalid;
-        } else if (!strcmp(opt, "--low")) {
-            number = &o->dsp.low_hz;
-        } else if (!strcmp(opt, "--high")) {
-            number = &o->dsp.high_hz;
-        } else if (!strcmp(opt, "--attack")) {
-            number = &o->dsp.attack_ms;
-        } else if (!strcmp(opt, "--release")) {
-            number = &o->dsp.release_ms;
+        } else if (!strcmp(opt, "--tone")) {
+            number = &o->dsp.tone;
         } else if (!strcmp(opt, "--gate")) {
             number = &o->dsp.gate;
-        } else if (!strcmp(opt, "--noise")) {
-            number = &o->dsp.noise;
         } else if (!strcmp(opt, "--gain")) {
             number = &o->dsp.gain;
         } else if (!strcmp(opt, "--mix")) {
@@ -316,18 +297,19 @@ static void put_u32le(uint8_t *buf, uint32_t x)
     put_u16le(buf + 2, (uint16_t)(x >> 16));
 }
 
-static int write_wav_header(FILE *out, uint32_t rate, uint32_t bytes)
+static int write_wav_header(FILE *out, uint32_t rate, uint16_t channels, uint64_t frames)
 {
+    uint32_t bytes = (uint32_t)(frames * channels * 2);
     uint8_t h[44] = {0};
     memcpy(h, "RIFF", 4);
     put_u32le(h + 4, 36u + bytes);
     memcpy(h + 8, "WAVEfmt ", 8);
     put_u32le(h + 16, 16);
     put_u16le(h + 20, 1); /* PCM */
-    put_u16le(h + 22, 1); /* mono */
+    put_u16le(h + 22, channels);
     put_u32le(h + 24, rate);
-    put_u32le(h + 28, rate * 2);
-    put_u16le(h + 32, 2);
+    put_u32le(h + 28, rate * channels * 2);
+    put_u16le(h + 32, (uint16_t)(channels * 2));
     put_u16le(h + 34, 16);
     memcpy(h + 36, "data", 4);
     put_u32le(h + 40, bytes);
@@ -351,15 +333,24 @@ static void encode_pcm(uint8_t *p, float sample)
     put_u16le(p, (uint16_t)s);
 }
 
-static int write_samples(FILE *out, const float *samples, size_t n, int wav,
-                         uint64_t *frames)
+/* Delay compensation and RIFF limits are in frames, not interleaved samples. */
+static int emit(vp330_t *v, FILE *out, float *left, size_t n, int wav, size_t *skip, uint64_t *frames)
 {
-    uint8_t bytes[2 * VP330_MAX_HOP];
-    const uint64_t limit = (UINT32_MAX - 36u) / 2u;
+    float right[VP330_MAX_HOP];
+    size_t width = v->cfg.ensemble ? 4 : 2;
+    if (v->cfg.ensemble) vp330_process_stereo(v, left, left, right, n);
+    else vp330_process(v, left, left, n);
+    size_t drop = n < *skip ? n : *skip;
+    *skip -= drop;
+    n -= drop;
+    uint8_t bytes[4 * VP330_MAX_HOP];
+    uint64_t limit = (UINT32_MAX - 36u) / width;
     size_t count = wav && *frames + n > limit ? (size_t)(limit - *frames) : n;
-    for (size_t i = 0; i < count; ++i)
-        encode_pcm(bytes + i * 2, samples[i]);
-    size_t written = fwrite(bytes, 2, count, out);
+    for (size_t i = 0; i < count; ++i) {
+        encode_pcm(bytes + i * width, left[i + drop]);
+        if (width == 4) encode_pcm(bytes + i * width + 2, right[i + drop]);
+    }
+    size_t written = fwrite(bytes, width, count, out);
     *frames += written;
     if (written != count) {
         fprintf(stderr, "vp330: error writing audio: %s\n", strerror(errno));
@@ -370,15 +361,6 @@ static int write_samples(FILE *out, const float *samples, size_t n, int wav,
         return 0;
     }
     return 1;
-}
-
-/* Skip the initial delay and flush the same number of samples at EOF. */
-static int emit(FILE *out, const float *samples, size_t n, int wav,
-                size_t *skip, uint64_t *frames)
-{
-    size_t drop = n < *skip ? n : *skip;
-    *skip -= drop;
-    return write_samples(out, samples + drop, n - drop, wav, frames);
 }
 
 static int process_audio(vp330_t *v, const options_t *o, FILE *in, FILE *out, uint64_t *frames)
@@ -399,9 +381,8 @@ static int process_audio(vp330_t *v, const options_t *o, FILE *in, FILE *out, ui
         size_t n = got / 2;
         for (size_t i = 0; i < n; ++i)
             samples[i] = decode_pcm(bytes + i * 2);
-        vp330_process(v, samples, samples, n);
         fed |= n != 0;
-        if (!emit(out, samples, n, o->wav, &skip, frames))
+        if (!emit(v, out, samples, n, o->wav, &skip, frames))
             return 0;
         if (!ok) break;
         if (got & 1) {
@@ -418,8 +399,7 @@ static int process_audio(vp330_t *v, const options_t *o, FILE *in, FILE *out, ui
         while (left) {
             size_t n = left < v->hop ? left : v->hop;
             memset(samples, 0, n * sizeof(*samples));
-            vp330_process(v, samples, samples, n);
-            if (!emit(out, samples, n, o->wav, &skip, frames))
+            if (!emit(v, out, samples, n, o->wav, &skip, frames))
                 return 0;
             left -= n;
         }
@@ -431,7 +411,8 @@ static int run(vp330_t *v, const options_t *o, FILE *in, FILE *out)
 {
     uint64_t frames = 0;
     uint32_t rate = (uint32_t)v->cfg.sample_rate;
-    if (o->wav && (fseek(out, 0, SEEK_SET) != 0 || !write_wav_header(out, rate, 0))) {
+    uint16_t channels = v->cfg.ensemble ? 2 : 1;
+    if (o->wav && (fseek(out, 0, SEEK_SET) != 0 || !write_wav_header(out, rate, channels, 0))) {
         fprintf(stderr, "vp330: could not start WAV output\n");
         return 0;
     }
@@ -439,7 +420,7 @@ static int run(vp330_t *v, const options_t *o, FILE *in, FILE *out)
     /* Keep the WAV data playable after a read error. Preserve the error status. */
     int ok = process_audio(v, o, in, out, &frames);
     if (o->wav && (fseek(out, 0, SEEK_SET) != 0 ||
-                   !write_wav_header(out, rate, (uint32_t)(frames * 2)))) {
+                   !write_wav_header(out, rate, channels, frames))) {
         fprintf(stderr, "vp330: could not finalize WAV header\n");
         return 0;
     }

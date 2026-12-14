@@ -32,39 +32,33 @@ static OSStatus render(void *ctx, AudioUnitRenderActionFlags *flags,
 {
     (void)bus;
     live_t *l = ctx;
-    OSStatus err = noErr;
     if (!frames) return noErr;
+    UInt32 channels = l->vp330->cfg.ensemble ? 2 : 1;
+    OSStatus err = noErr;
     if (frames > l->capacity) err = kAudioUnitErr_TooManyFramesToProcess;
-    else if (!io || io->mNumberBuffers != 1 || io->mBuffers[0].mNumberChannels != 1)
-        err = kAudioUnitErr_FormatNotSupported;
+    else if (!io || io->mNumberBuffers != channels) err = kAudioUnitErr_FormatNotSupported;
+    UInt32 bytes = frames * (UInt32)sizeof(float);
+    for (UInt32 i = 0; !err && i < channels; ++i) {
+        AudioBuffer *out = &io->mBuffers[i];
+        if (out->mNumberChannels != 1) err = kAudioUnitErr_FormatNotSupported;
+        else if (!out->mData) out->mData = l->scratch + (size_t)i * l->capacity;
+        else if (out->mDataByteSize < bytes) err = kAudioUnitErr_InvalidPropertyValue;
+        if (!err) out->mDataByteSize = bytes;
+    }
     if (err) {
         atomic_store_explicit(&l->error, err, memory_order_relaxed);
         return err;
     }
-
-    UInt32 bytes = frames * (UInt32)sizeof(float);
     AudioBuffer *out = &io->mBuffers[0];
-    if (!out->mData) {
-        out->mData = l->scratch;
-    } else if (out->mDataByteSize < bytes) {
-        atomic_store_explicit(&l->error, kAudioUnitErr_InvalidPropertyValue, memory_order_relaxed);
-        return kAudioUnitErr_InvalidPropertyValue;
-    }
-    out->mDataByteSize = bytes;
-    if (atomic_load_explicit(&l->error, memory_order_relaxed)) {
-        memset(out->mData, 0, bytes);
-        *flags |= kAudioUnitRenderAction_OutputIsSilence;
-        return noErr;
-    }
-
     AudioBufferList input = { .mNumberBuffers = 1, .mBuffers = {{1, bytes, out->mData}} };
     AudioUnitRenderActionFlags mic_flags = 0;
-    err = AudioUnitRender(l->unit, &mic_flags, time, 1, frames, &input);
+    err = atomic_load_explicit(&l->error, memory_order_relaxed);
+    if (!err) err = AudioUnitRender(l->unit, &mic_flags, time, 1, frames, &input);
     if (!err && !(mic_flags & kAudioUnitRenderAction_OutputIsSilence) &&
         (!input.mBuffers[0].mData || input.mBuffers[0].mDataByteSize < bytes))
         err = kAudioUnitErr_InvalidPropertyValue;
     if (err) {
-        memset(out->mData, 0, bytes);
+        for (UInt32 i = 0; i < channels; ++i) memset(io->mBuffers[i].mData, 0, bytes);
         *flags |= kAudioUnitRenderAction_OutputIsSilence;
         atomic_store_explicit(&l->error, err, memory_order_relaxed);
         return noErr;
@@ -75,7 +69,10 @@ static OSStatus render(void *ctx, AudioUnitRenderActionFlags *flags,
         memset(out->mData, 0, bytes);
     else if (input.mBuffers[0].mData != out->mData)
         memmove(out->mData, input.mBuffers[0].mData, bytes);
-    vp330_process(l->vp330, out->mData, out->mData, frames);
+    if (channels == 2)
+        vp330_process_stereo(l->vp330, out->mData, out->mData, io->mBuffers[1].mData, frames);
+    else
+        vp330_process(l->vp330, out->mData, out->mData, frames);
     *flags &= ~(AudioUnitRenderActionFlags)kAudioUnitRenderAction_OutputIsSilence;
     return noErr;
 }
@@ -111,6 +108,11 @@ static int setup(live_t *l)
         .mBytesPerFrame = sizeof(float), .mChannelsPerFrame = 1,
         .mBitsPerChannel = 32
     };
+    AudioStreamBasicDescription playback = format;
+    if (l->vp330->cfg.ensemble) {
+        playback.mFormatFlags |= kAudioFormatFlagIsNonInterleaved;
+        playback.mChannelsPerFrame = 2;
+    }
     AURenderCallbackStruct cb = {render, l};
     if (!audio_ok(AudioUnitSetProperty(l->unit, kAudioOutputUnitProperty_EnableIO,
                                       kAudioUnitScope_Input, 1, &yes, sizeof(yes)), "enable microphone") ||
@@ -121,7 +123,7 @@ static int setup(live_t *l)
         !audio_ok(AudioUnitSetProperty(l->unit, kAudioUnitProperty_StreamFormat,
                                       kAudioUnitScope_Output, 1, &format, sizeof(format)), "set microphone format") ||
         !audio_ok(AudioUnitSetProperty(l->unit, kAudioUnitProperty_StreamFormat,
-                                      kAudioUnitScope_Input, 0, &format, sizeof(format)), "set playback format") ||
+                                      kAudioUnitScope_Input, 0, &playback, sizeof(playback)), "set playback format") ||
         !audio_ok(AudioUnitSetProperty(l->unit, kAudioUnitProperty_SetRenderCallback,
                                       kAudioUnitScope_Input, 0, &cb, sizeof(cb)), "set audio callback"))
         return 0;
@@ -133,7 +135,7 @@ static int setup(live_t *l)
                                       kAudioUnitScope_Global, 0, &l->capacity, &size), "get audio buffer size"))
         return 0;
     if (!l->capacity || l->capacity > UINT32_MAX / sizeof(float) ||
-        !(l->scratch = calloc(l->capacity, sizeof(float)))) {
+        !(l->scratch = calloc(l->capacity, playback.mChannelsPerFrame * sizeof(float)))) {
         fprintf(stderr, "vp330: could not allocate audio buffer\n");
         return 0;
     }
@@ -163,8 +165,9 @@ int vp330_live(vp330_t *v)
     }
     if (!audio_ok(AudioOutputUnitStart(l.unit), "start live audio")) goto done;
     started = 1;
-    fprintf(stderr, "vp330: %zu voice%s, %zu bands, %d Hz\n", v->cfg.voices,
-            v->cfg.voices == 1 ? "" : "s", v->cfg.bands, v->cfg.sample_rate);
+    fprintf(stderr, "vp330: %zu voice%s, %d bands, %d Hz, %s\n", v->cfg.voices,
+            v->cfg.voices == 1 ? "" : "s", VP330_BANDS, v->cfg.sample_rate,
+            v->cfg.ensemble ? "stereo ensemble" : "mono");
     while (!interrupted && !atomic_load_explicit(&l.error, memory_order_relaxed))
         nanosleep(&(struct timespec){.tv_nsec = 50000000L}, NULL);
     ok = audio_ok(atomic_load_explicit(&l.error, memory_order_relaxed), "live audio render");
