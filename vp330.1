@@ -1,0 +1,131 @@
+.TH VP330 1 "December 14, 2026" "vp330" "User Commands"
+.SH NAME
+vp330 \- channel vocoder
+.SH SYNOPSIS
+.B vp330
+.RI [ options ]
+.SH DESCRIPTION
+.B vp330
+applies the spectral envelope of the input signal to a synthesized carrier.
+By default, it reads PCM from standard input and writes it to standard output.
+The PCM format is mono, signed 16-bit little-endian, without a header.
+.PP
+For files and pipes,
+.B vp330
+compensates for the processing delay to align the output with the input.
+The output has the same duration as the input unless
+.B \-\-tail
+adds a release tail.
+.SH OPTIONS
+.TP
+.B \-\-mic
+Use the default microphone and audio output for live playback (macOS only).
+Use headphones to prevent feedback.
+Press Ctrl+C to stop.
+This option is incompatible with
+.BR \-i ,
+.BR \-o ,
+.BR \-\-wav ,
+and
+.BR \-\-tail .
+.TP
+.BI \-i " FILE"
+Read raw PCM from
+.IR FILE .
+The default is
+.B \-
+(standard input).
+.TP
+.BI \-o " FILE"
+Write output to
+.IR FILE .
+The default is
+.B \-
+(standard output).
+.TP
+.B \-\-wav
+Write a WAV header before the PCM data.
+Requires a seekable output file specified with
+.BR \-o .
+.TP
+.BI \-r " HZ"
+Set the sample rate, 8000 to 96000 Hz (default: 44100).
+.TP
+.BI \-p " HZ" | NOTE
+Set the carrier root pitch in Hz or by note name, such as C3 or F#3.
+The range is 40 to 1000 Hz (default: 150 Hz).
+.TP
+.BI \-\-chord " NAME"
+Select a chord:
+.BR mono ,
+.BR octave ,
+.BR power ,
+.BR major ,
+.BR minor ,
+.BR sus4 ,
+.BR maj7 ,
+or
+.BR min7 .
+The default is
+.BR mono .
+.TP
+.BI \-\-intervals " S"
+Specify 1 to 8 comma-separated offsets from the root pitch.
+Each offset ranges from \-24 to 24 semitones.
+Examples:
+.B 0,4,7
+and
+.BR \-0.12,0,0.12 .
+If both
+.B \-\-chord
+and
+.B \-\-intervals
+are present, the last one takes effect.
+.TP
+.BI \-b " N"
+Select 4 to 32 logarithmically spaced frequency bands (default: 16).
+.TP
+.BI \-w " WAVE"
+Select the carrier waveform:
+.BR saw ,
+.BR square ,
+or
+.BR blend .
+The default is
+.BR saw .
+.TP
+.BI \-\-low " HZ"
+Set the lowest band center frequency in Hz (default: 120).
+.TP
+.BI \-\-high " HZ"
+Set the highest band center frequency in Hz.
+The default is the smaller of 8000 Hz and 42% of the sample rate.
+.TP
+.BI \-\-attack " MS"
+Set the envelope attack time, 0.5 to 100 ms (default: 4).
+.TP
+.BI \-\-release " MS"
+Set the envelope release time, 1 to 500 ms (default: 35).
+.TP
+.BI \-\-gate " LEVEL"
+Set the envelope floor, 0 to 0.2 (default: 0.0015).
+.TP
+.BI \-\-noise " MIX"
+Set the proportion of noise in the carrier, 0 to 1 (default: 0.06).
+.TP
+.BI \-\-gain " GAIN"
+Set the gain of the processed signal, 0 to 10 (default: 1.6).
+.TP
+.BI \-\-mix " LEVEL"
+Set the dry/wet mix from 0 (original signal) to 1 (processed signal).
+The default is 1.
+.TP
+.BI \-\-formant " S"
+Shift the spectral envelope by \-12 to 12 semitones (default: 0).
+The carrier pitch does not change.
+.TP
+.BI \-\-tail " MS"
+Append a release tail of 0 to 2000 ms after the input ends (default: 0).
+.TP
+.BR \-h ", " \-\-help
+Print a summary of the options and exit.

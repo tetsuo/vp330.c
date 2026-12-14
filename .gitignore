@@ -1,0 +1,14 @@
+/vp330
+/vp330-scalar
+/test-dsp
+/test-dsp-scalar
+/test-dsp-sanitize
+/test-dsp-scalar-sanitize
+/test-dsp-sanitize.dSYM/
+/test-dsp-scalar-sanitize.dSYM/
+/test-live
+/test-live-sanitize
+/test-live-sanitize.dSYM/
+/bench
+/bench-scalar
+/__pycache__/
